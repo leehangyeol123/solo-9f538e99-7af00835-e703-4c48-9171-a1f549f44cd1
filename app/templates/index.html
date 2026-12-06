@@ -29,7 +29,7 @@
   <table id="keys">
     <thead><tr>
       <th>缓存键</th><th>轮次</th><th>状态</th><th>SHA-256</th>
-      <th>未命中原因</th><th>更新时间</th><th>下载</th>
+      <th>未命中原因</th><th>更新时间</th><th>下载 / 预览</th>
     </tr></thead>
     <tbody></tbody>
   </table>
@@ -57,7 +57,18 @@
 </section>
 
 <section>
-  <h2>4. 维护者:为隔离的键开一轮复验</h2>
+  <h2>4. 浏览器预览(命中的键 · ZIP 内 HTML 入口)</h2>
+  <input id="v-key" placeholder="cache_key(点表格可带入选中的命中键)" size="28">
+  <input id="v-entry" placeholder="ZIP 内入口,如 dist/index.html" size="32">
+  <button id="v-open" onclick="openPreview()">打开预览</button>
+  <span id="v-link"></span>
+  <div style="font-size:.8rem;color:#666;margin-top:.4rem">
+    预览链接绑定当前轮次与包摘要;禁用脚本沙箱内打开,样式和图片只从本包读取。
+  </div>
+</section>
+
+<section>
+  <h2>5. 维护者:为隔离的键开一轮复验</h2>
   <input id="r-key" placeholder="cache_key">
   <input id="r-token" placeholder="维护者令牌" type="password">
   <button onclick="reverify()">开启复验</button>
@@ -80,12 +91,26 @@ async function refresh() {
   for (const k of d.keys) {
     const cls = k.state === "available" ? "ok" : (k.state === "quarantined" ? "bad" : "wait");
     const dl = k.hit ? `<a href="/download/${encodeURIComponent(k.cache_key)}">下载</a>` : "—";
-    tb.insertAdjacentHTML("beforeend",
-      `<tr><td><code>${k.cache_key}</code></td><td>${k.round}</td>` +
+    const row = `<tr><td><code>${k.cache_key}</code></td><td>${k.round}</td>` +
       `<td class="${cls}">${k.state}</td>` +
       `<td>${k.digest ? k.digest.slice(0, 16) + "…" : "—"}</td>` +
-      `<td>${k.miss_reason || "—"}</td><td>${k.updated_at || "—"}</td><td>${dl}</td></tr>`);
+      `<td>${k.miss_reason || "—"}</td><td>${k.updated_at || "—"}</td><td>${dl}</td></tr>`;
+    tb.insertAdjacentHTML("beforeend", row);
+    const tr = tb.lastElementChild;
+    tr.dataset.key = k.cache_key;
+    if (k.hit) {
+      tr.style.cursor = "pointer";
+      tr.title = "点此行选中该命中的键,填入预览表单";
+      tr.onclick = () => { $("v-key").value = k.cache_key; queryKeyValue(k.cache_key); };
+    }
   }
+}
+
+async function queryKeyValue(key) {
+  const r = await fetch(`/api/keys/${encodeURIComponent(key)}`);
+  const d = await r.json();
+  say(d);
+  if (d.hit) $("v-key").value = key;
 }
 
 async function claim() {
@@ -120,6 +145,31 @@ async function reverify() {
      body: JSON.stringify({token: $("r-token").value})});
   say(await r.json());
   refresh();
+}
+
+/**
+ * 选中的命中键 + ZIP 内 HTML 入口 -> 开预览。
+ * 预览内容由服务端按 (键, 轮次, 摘要) 从缓存包读取,页面不接受本地 ZIP。
+ */
+async function openPreview() {
+  const key = $("v-key").value.trim();
+  const entry = $("v-entry").value.trim();
+  const href = $("v-link");
+  href.textContent = "";
+  if (!key || !entry) { say("请填缓存键与 ZIP 内 HTML 入口"); return; }
+  const r = await fetch(`/api/keys/${encodeURIComponent(key)}/preview`,
+    {method: "POST", headers: {"Content-Type": "application/json"},
+     body: JSON.stringify({entry})});
+  const d = await r.json();
+  say(d);
+  if (d.preview_url) {
+    const a = document.createElement("a");
+    a.href = d.preview_url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = `打开预览 · 第 ${d.round} 轮 · ${d.digest.slice(0, 12)}…`;
+    href.appendChild(a);
+  }
 }
 
 refresh();

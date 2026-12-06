@@ -12,18 +12,40 @@ State machine per cache key (rounds):
 """
 import hashlib
 import io
+import mimetypes
 import os
+import posixpath
 import re
 import secrets
 import sqlite3
 import time
+import zipfile
 from datetime import datetime, timezone
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import (Flask, Response, jsonify, redirect, render_template,
+                   request, send_file)
 
 DB_PATH = os.environ.get("DB_PATH", "/data/cache.db")
 MAINTAINER_TOKEN = os.environ.get("MAINTAINER_TOKEN", "dev-token")
 MAX_WAIT_SECONDS = 30
+
+# Preview pages run in a script-disabled sandbox. Styles and images may only
+# come from the same preview bundle (the ZIP); nothing else is allowed.
+PREVIEW_CSP = (
+    "sandbox allow-same-origin; default-src 'none'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; "
+    "media-src 'self'; script-src 'none'; object-src 'none'; "
+    "frame-src 'none'; frame-ancestors 'none'; connect-src 'none'; "
+    "base-uri 'none'; form-action 'none'"
+)
+PREVIEW_HEADERS = {
+    "Content-Security-Policy": PREVIEW_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
+PREVIEW_TTL_SECONDS = 6 * 3600
+MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024 * 1024  # 256 MiB bundle cap
@@ -55,6 +77,15 @@ CREATE TABLE IF NOT EXISTS bundles (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bundles_key ON bundles(cache_key, round, digest);
+CREATE TABLE IF NOT EXISTS previews (
+    token      TEXT PRIMARY KEY,
+    cache_key  TEXT NOT NULL,
+    round      INTEGER NOT NULL,
+    digest     TEXT NOT NULL,
+    entry      TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 MISS_REASONS = {
@@ -255,6 +286,163 @@ def download(cache_key):
     return send_file(io.BytesIO(b["data"]), mimetype="application/zip",
                      as_attachment=True,
                      download_name=f"{safe}-{b['digest'][:12]}.zip")
+
+
+# ---------------------------------------------------------------- preview
+#
+# A preview is bound to (cache_key, round, digest) at the moment it is opened.
+# Every page and asset request re-checks that binding against the live key row,
+# so an isolation, a new round, or a key change invalidates old links. Links are
+# also invalidated when the key later returns to the same digest in a new round.
+
+def _zip_index(data):
+    """Return (files, duplicate) where files maps normalized ZIP names to bytes.
+
+    Names are normalized to POSIX paths and must stay inside the archive.
+    A duplicate normalized path anywhere in the archive makes it unservable.
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        names = zf.namelist()
+    except (zipfile.BadZipFile, OSError):
+        return None, False
+    files = {}
+    seen = set()
+    total = 0
+    infos = zf.infolist()
+    for raw, info in zip(names, infos):
+        name = raw.replace("\\", "/")
+        if name.startswith("/") or ".." in name.split("/"):
+            return None, False
+        norm = posixpath.normpath(name)
+        if norm in seen:
+            return None, True
+        seen.add(norm)
+        if info.is_dir() or norm.endswith("/"):
+            continue
+        total += info.file_size
+        if total > MAX_UNPACKED_BYTES:
+            return None, False
+        try:
+            files[norm] = zf.read(info)
+        except (zipfile.BadZipFile, OSError, KeyError, RuntimeError):
+            return None, False
+    return files, False
+
+
+def _load_available_bundle(cache_key, round_, digest):
+    with get_db() as conn:
+        k = conn.execute("SELECT * FROM keys WHERE cache_key=?",
+                         (cache_key,)).fetchone()
+        if (k is None or k["state"] != "available" or k["round"] != round_
+                or k["digest"] != digest):
+            return None
+        return conn.execute(
+            "SELECT data FROM bundles WHERE cache_key=? AND round=? AND digest=?"
+            " ORDER BY id DESC LIMIT 1", (cache_key, round_, digest)).fetchone()
+
+
+def _preview_ctx(token):
+    """Live preview row, or None if the link no longer matches its key."""
+    with get_db() as conn:
+        p = conn.execute("SELECT * FROM previews WHERE token=?",
+                         (token,)).fetchone()
+        if p is None or p["expires_at"] < time.time():
+            return None
+        return p
+
+
+def _lookup_preview_bundle(p):
+    b = _load_available_bundle(p["cache_key"], p["round"], p["digest"])
+    return b, _zip_index(b["data"]) if b else (None, False)
+
+
+def _encode_path(path):
+    from urllib.parse import quote
+    return quote(path, safe="/")
+
+
+@app.post("/api/keys/<cache_key>/preview")
+def open_preview(cache_key):
+    body = request.get_json(silent=True) or request.form
+    entry = (body.get("entry") or "").strip().replace("\\", "/")
+    with get_db() as conn:
+        k = conn.execute("SELECT * FROM keys WHERE cache_key=?",
+                         (cache_key,)).fetchone()
+    if k is None or k["state"] != "available":
+        payload = key_payload(k)
+        return err(409, "not previewable", cache_key=cache_key,
+                   miss_reason=payload["miss_reason"])
+    b = _load_available_bundle(cache_key, k["round"], k["digest"])
+    if b is None:
+        return err(409, "bundle unavailable")
+    files, dup = _zip_index(b["data"])
+    if files is None:
+        if dup:
+            return err(409, "duplicate path in bundle")
+        return err(409, "unreadable bundle")
+    if not entry:
+        return err(400, "entry is required")
+    if entry.startswith("/") or ".." in entry.split("/"):
+        return err(400, "entry must be inside the bundle")
+    norm = posixpath.normpath(entry)
+    if norm not in files:
+        return err(404, "entry not found in bundle", entry=norm)
+    if not norm.lower().endswith((".html", ".htm")):
+        return err(400, "entry must be an HTML file")
+    token = secrets.token_urlsafe(24)
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO previews(token, cache_key, round, digest, entry,"
+            " expires_at, created_at) VALUES(?,?,?,?,?,?,?)",
+            (token, cache_key, k["round"], k["digest"], norm,
+             time.time() + PREVIEW_TTL_SECONDS, now()))
+    url = f"/preview/{token}/" + _encode_path(norm)
+    return jsonify({"preview_url": url, "token": token,
+                    "cache_key": cache_key, "round": k["round"],
+                    "digest": k["digest"], "entry": norm})
+
+
+@app.get("/preview/<token>/")
+def preview_root(token):
+    p = _preview_ctx(token)
+    if p is None:
+        return err(410, "preview expired or invalid")
+    return redirect(f"/preview/{token}/" + _encode_path(p["entry"]))
+
+
+@app.get("/preview/<token>/<path:asset>")
+def preview_file(token, asset):
+    """Serve the preview entry page and every asset from the same bundle.
+
+    The URL mirrors the ZIP entry path, so relative links inside the bundle
+    resolve exactly as they would in the archive.
+    """
+    p = _preview_ctx(token)
+    if p is None:
+        return err(410, "preview expired or invalid")
+    b, indexed = _lookup_preview_bundle(p)
+    if b is None:
+        return err(410, "preview no longer matches the cache key")
+    files, dup = indexed
+    if files is None:
+        return err(409 if dup else 410, "bundle no longer previewable")
+    name = asset.replace("\\", "/")
+    if name.startswith("/") or ".." in name.split("/"):
+        return err(404, "asset not found")
+    norm = posixpath.normpath(name)
+    if norm not in files:
+        return err(404, "asset not found")
+    data = files[norm]
+    if norm == p["entry"]:
+        return Response(data.decode("utf-8", "replace"), mimetype="text/html",
+                        headers=PREVIEW_HEADERS)
+    ctype = mimetypes.guess_type(norm)[0] or "application/octet-stream"
+    headers = dict(PREVIEW_HEADERS)
+    if ctype.startswith("text/") and "charset" not in ctype:
+        ctype += "; charset=utf-8"
+    return Response(data, content_type=ctype, headers=headers)
 
 
 # ---------------------------------------------------------------- re-verify

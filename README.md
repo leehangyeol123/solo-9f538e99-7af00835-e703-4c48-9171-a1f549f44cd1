@@ -36,10 +36,28 @@ docker compose up --build        # 监听 8000 端口,数据存 named volume
 | `GET /api/keys/<key>` | 查询;`?wait=N`(≤30s)在复验期间限时等待,否则立即返回未命中 |
 | `GET /api/keys` | 全部键状态 + 最近上传(供页面轮询) |
 | `GET /download/<key>` | 仅 `available` 可下,否则 409 + 未命中原因 |
+| `POST /api/keys/<key>/preview` | 命中键开浏览器预览:`{entry}` 为 ZIP 内 HTML 入口 |
+| `GET /preview/<token>/<zip 内路径>` | 预览页面与资源,仅从绑定包读取;失效返回 410 |
 | `POST /api/keys/<key>/reverify` | 维护者开复验(头 `X-Maintainer-Token` 或表单 `token`) |
 
-**网页** `GET /`:状态表(3s 自动刷新,含状态、轮次、摘要、未命中原因、下载链接),
-以及领回执、交包、查询(可设等待秒数)、开复验四个表单。
+**浏览器预览(第 6 组需求)**
+
+- 在原页点表格里的命中键 → 自动填入缓存键,填 ZIP 内 HTML 入口(如 `dist/index.html`),
+  点「打开预览」得到 `POST /api/keys/<key>/preview` 返回的链接。原页另有状态表
+  (3s 自动刷新)与领回执、交包、查询(可设等待秒数)、开复验表单。
+- 预览 token 记录 `(cache_key, round, digest, entry)`,链接路径直接映射 ZIP 内相对路径:
+  `/preview/<token>/dist/index.html`、`/preview/<token>/dist/css/site.css`、
+  `/preview/<token>/dist/img/logo.png`。因此包内 `css/site.css`、`img/logo.png`
+  等相对引用照常解析,且页面、样式、图片都由**同一份 ZIP** 读取。
+- 每次页面/资源请求都重新核对 token 与键的实时状态:键被隔离、进入新轮次、
+  或第 2 轮恢复到与旧链接相同的摘要,旧链接一律 410(页面和资源分别校验)。
+  新轮即使摘要回到原值也必须重新 `POST .../preview` 拿新 token。
+- 响应头 `Cache-Control: no-store`;沙箱 CSP:`sandbox allow-same-origin`(无
+  `allow-scripts`)+ `script-src 'none'`、`connect-src 'none'`、`frame-ancestors 'none'`,
+  样式/图片/字体只允许本预览路径。浏览器实测包内 `<script>` 不执行、页面内注入脚本被拦。
+- ZIP 校验:路径归一化后重复(含 `./a` 与 `a`、`a` 与 `a/../a` 等)→ 409 拒绝开预览;
+  入口必须是包内 HTML 否则 400/404;越界路径 → 400/404;缺失资源 → 404;解压总量上限 512 MiB。
+- 预览 token 有效期 6 小时(`PREVIEW_TTL_SECONDS`),过期同样视为失效。
 
 未命中原因:`no_artifact`(从未有包)、`quarantined`(同轮摘要冲突)、`reverifying`(复验进行中)。
 
@@ -54,11 +72,29 @@ docker compose up --build        # 监听 8000 端口,数据存 named volume
 - 恢复瞬间 `wait=10` 的挂起查询被及时唤醒并返回命中;
 - 恢复后同轮再现不同摘要 → 再次隔离,第二轮复验以新摘要恢复;
 - 回执一次性(重复使用 409)、未知键 `no_artifact`。
-- 另冒烟验证:`GET /` 页面渲染正常,`docker-compose.yml` YAML 语法校验通过。
+
+`python3 scripts/previewtest.py` —— **58 项检查全部通过**,覆盖:
+- 命中键开预览,链接绑定轮次与摘要;入口缺失 404、非 HTML 400、越界 400、未命中 409;
+- 页面、相对路径 CSS、相对路径图片均从同一 ZIP 返回,类型正确、`no-store`;
+- 缺失样式/图片/越界资源 404;ZIP 内归一化重名路径拒绝开预览(409);
+- 隔离后旧页面与旧资源链接均 410,且不能再开预览;
+- 换轮(未恢复)→ 旧链接 410;第 2 轮恢复**原摘要**后旧链接仍 410,必须重新开预览。
+
+`python3 scripts/browsertest.py`(Playwright + Chromium,需先安装浏览器)—— **15 项检查通过**:
+- 真实浏览器中从原页选中命中键、填入口、打开预览;
+- 本包样式生效(`rgb(12, 34, 56)`)、本包 PNG 加载且 URL 属于预览路径;
+- 包内 `<script>` 未执行、页面内注入脚本被沙箱/CSP 拦下、`connect-src 'none'` 拦截页面内 fetch;
+- 缺失资源浏览器请求 404;隔离后浏览器打开旧页面显示拒绝、旧资源 410。
 
 ## 待补项
 
-- 本环境无 Docker,`docker compose up` 未实机跑过;Dockerfile/compose 仅做静态检查,建议交付后在有 Docker 的机器上验证一次构建与卷持久化。
-- 生产化:换 gunicorn、回执/上传加认证与限流、维护者令牌改密管;包体可改存对象存储(SQLite 仅存元数据)。
+- 本环境无 Docker(`docker` 命令与 daemon 均不可用,rootless `unshare` 也被禁止),
+  `docker compose up` 未实机跑过;Dockerfile/compose 仅做静态检查。预览功能走的是
+  Flask 路由,不依赖 Docker,已用本地 Flask + 临时 SQLite 实测。建议在有 Docker 的机器上
+  验证一次构建与卷持久化。
+- 生产化:换 gunicorn、回执/上传/预览加认证与限流、维护者令牌改密管;包体可改存对象存储(SQLite 仅存元数据)。
+- 每次预览请求都会解压整份 ZIP,大包下开销高;可用带缓存的解压索引或对象存储直读。
+- 预览沙箱仍保留 `allow-same-origin`(相对资源加载所需);脚本已被禁用且 `connect-src 'none'`,
+  但仍有同源 GET 请求面。若需更强隔离,可把预览放到独立源/独立路径域。
 - 复验轮内不同摘要并存时目前静默等待多数一致,没有冲突告警与界面明细;等待唤醒为 0.2s 轮询,可换条件变量/通知。
 - 无包体大小分片、断点续传与保留策略(旧轮次包体清理)。
